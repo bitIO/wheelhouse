@@ -29,6 +29,10 @@ case "$1 $2" in
           echo x >>"$FAKE/body-reads"
           [ "$(wc -l <"$FAKE/body-reads")" -gt 1 ] && exit 1
         fi
+        if [ -f "$FAKE/merged" ] && [ -f "$FAKE/body-$3-after-merge" ]; then
+          fixture "body-$3-after-merge"
+          exit 0
+        fi
         fixture "body-$3" ;;
       *"--json state,labels"*) fixture "info-$3" ;;
       *"--json labels"*)
@@ -47,12 +51,18 @@ case "$1 $2" in
         if [ -f "$FAKE/head-moves" ] && [ "$(wc -l <"$FAKE/head-reads")" -gt 1 ]; then echo def456; else echo abc123; fi ;;
       *"--json state"*) if [ -f "$FAKE/pr-state" ]; then cat "$FAKE/pr-state"; else echo MERGED; fi ;;
     esac ;;
-  "pr merge") [ -f "$FAKE/merge-fails" ] && exit 1 ;;
+  "pr merge") [ -f "$FAKE/merge-fails" ] && exit 1; : >"$FAKE/merged" ;;
   api\ repos/*/issues/*) n=${2##*/}; if [ -f "$FAKE/assoc-$n" ]; then cat "$FAKE/assoc-$n"; else echo OWNER; fi ;;
   api\ repos/*/commits/*/check-runs | "api --paginate")
     case "$*" in
       *check-runs*) [ -f "$FAKE/checks-unreadable" ] && exit 1; fixture checks ;;
-      *"/status"*) [ -f "$FAKE/statuses-unreadable" ] && exit 1; fixture statuses ;;
+      *"/status"*)
+        [ -f "$FAKE/statuses-unreadable" ] && exit 1
+        if [ -f "$FAKE/statuses-after-poll" ] && [ -f "$FAKE/clock" ]; then
+          fixture statuses-after-poll
+        else
+          fixture statuses
+        fi ;;
     esac ;;
 esac
 exit 0
@@ -71,7 +81,18 @@ case "$1 $2" in
 esac
 exit 0
 EOF
-chmod +x "$WORK/bin/gh" "$WORK/bin/herdr"
+# Polling advances a fixture clock instead of waiting in real time.
+cat >"$WORK/bin/date" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = +%s ] || exit 2
+if [ -f "$FAKE/clock" ]; then cat "$FAKE/clock"; else echo 0; fi
+EOF
+cat >"$WORK/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+now=$(date +%s)
+printf '%s\n' "$((now + $1))" >"$FAKE/clock"
+EOF
+chmod +x "$WORK/bin/gh" "$WORK/bin/herdr" "$WORK/bin/date" "$WORK/bin/sleep"
 
 # scenario NAME: a fresh fixture directory with an autopilot epic #20 whose only open story is #13
 # and a green PR #7 that closes it. Tests then change the fixtures they care about.
@@ -92,8 +113,8 @@ scenario() {
 run() {
   local token=test-session-token
   [ -f "$FAKE/no-token" ] && token=""
-  PATH="$WORK/bin:$PATH" WHEELHOUSE_RUNNER_CI_POLL=0 WHEELHOUSE_SESSION_TOKEN="$token" \
-    bash "$RUNNER" --repo o/r --workdir "$WORK" >"$FAKE/out" 2>&1
+  PATH="$WORK/bin:$PATH" WHEELHOUSE_RUNNER_CI_POLL=60 WHEELHOUSE_SESSION_TOKEN="$token" \
+    bash "$RUNNER" --repo o/r --workdir "$WORK" "$@" >"$FAKE/out" 2>&1
   echo $? >"$FAKE/rc"
 }
 
@@ -335,6 +356,48 @@ for which in checks statuses; do
   check "25 $which unreadable: no merge" lacks gh.log "pr merge"
   check "25 $which unreadable: no needs-human" lacks gh.log "needs-human"
 done
+
+# 26. A passing check does not override a pending status; both are read again before merging.
+scenario pending-then-green
+printf 'pending\n' >"$FAKE/statuses"
+printf 'pass\n' >"$FAKE/statuses-after-poll"
+run --ci-timeout 2
+check "26 polls for the pending status" test "$(cat "$FAKE/clock" 2>/dev/null)" = 60
+check "26 reads checks on both polls" test "$(grep -cF 'api --paginate repos/o/r/commits/abc123/check-runs' "$FAKE/gh.log")" = 2
+check "26 merges once the status passes" has gh.log "pr merge 7 -R o/r --squash --match-head-commit abc123"
+check "26 exits 0" test "$(cat "$FAKE/rc")" = 0
+
+# 27. Pending or missing CI results reach the deadline without merging or closing the workspace.
+for result in pending missing; do
+  scenario "ci-$result"
+  if [ "$result" = pending ]; then printf 'pending\n' >"$FAKE/statuses"; else : >"$FAKE/checks"; fi
+  run --ci-timeout 1
+  check "27 $result: reaches the deadline" test "$(cat "$FAKE/clock" 2>/dev/null)" = 60
+  check "27 $result: exits 1" test "$(cat "$FAKE/rc")" = 1
+  check "27 $result: no merge" lacks gh.log "pr merge"
+  check "27 $result: labels the story" has gh.log "issue edit 13 -R o/r --add-label needs-human"
+  check "27 $result: explains the timeout" has gh.log "The checks on PR #7 did not pass within 1 min"
+  check "27 $result: keeps the workspace" lacks herdr.log "workspace close"
+done
+
+# 28. Tick only the selected story in the latest epic body, preserving a later edit.
+scenario epic-edited-during-delivery
+printf '## Stories\n- [ ] #13\n- [ ] #130 Later\n\nNew epic notes\n' >"$FAKE/body-20-after-merge"
+run
+check "28 uses the latest body and preserves #130" has gh.log \
+  'issue edit 20 -R o/r --body ## Stories|- [x] #13|- [ ] #130 Later||New epic notes'
+check "28 does not close an already closed story" lacks gh.log "issue close"
+check "28 closes the finished workspace" has herdr.log "workspace close w9"
+check "28 exits 0" test "$(cat "$FAKE/rc")" = 0
+
+# 29. A failed result takes precedence even when another service is still pending.
+scenario red-with-pending
+printf 'pending\n' >"$FAKE/checks"
+printf 'fail\n' >"$FAKE/statuses"
+run --ci-timeout 1
+check "29 does not wait on the pending check" test ! -e "$FAKE/clock"
+check "29 explains the failure" has gh.log "CI is red on PR #7"
+check "29 does not merge" lacks gh.log "pr merge"
 
 printf '%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
