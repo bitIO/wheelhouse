@@ -1,3 +1,7 @@
 # The scripts print Markdown with literal backticks and OpenCode's literal $ARGUMENTS,
 # so single quotes that don't expand are intentional.
 disable=SC2016
+
+# SC2337 (grep -q in pipefail pipelines) is new in shellcheck 0.12 and flags long-standing
+# patterns; revisit it separately instead of failing CI on every runner image update.
+disable=SC2337
