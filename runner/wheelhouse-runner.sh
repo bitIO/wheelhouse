@@ -173,7 +173,7 @@ stopped_by_session() {
 phase() {
   local out
   if ! out=$(herdr agent prompt "$AGENT" "$1 #$STORY unattended" --wait --timeout $(($2 * 60000)) 2>&1); then
-    local stopped="It was interrupted."
+    local stopped="The runner sent it Escape to stop it, but couldn't confirm it stopped: check the pane before touching the clone."
     herdr agent send-keys "$AGENT" Escape >/dev/null 2>&1 || stopped="It could not be interrupted and may still be running."
     escalate "\`$1\` did not finish (herdr: $(printf '%s' "$out" | json_field code), limit $2 min) in $AGENT, workspace $WS_ID. $stopped"
   fi
@@ -214,8 +214,12 @@ while :; do
 done
 
 # 5. Merge exactly the commit whose checks passed, confirm it, then tick, close and report.
-[ "$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid)" = "$HEAD_SHA" ] ||
-  escalate "PR #$PR got new commits while its checks ran."
+now_sha=$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid) || fail "gh could not read PR #$PR"
+[ "$now_sha" = "$HEAD_SHA" ] || escalate "PR #$PR got new commits while its checks ran."
+# A person may have put the story on hold while the checks ran.
+if stopped_by_session; then
+  escalate "Someone labeled #$STORY \`needs-human\` while its checks ran."
+fi
 gh pr merge "$PR" -R "$REPO" --squash --match-head-commit "$HEAD_SHA" >/dev/null ||
   escalate "\`gh pr merge $PR\` failed (the PR may have changed after its checks passed)."
 [ "$(gh pr view "$PR" -R "$REPO" --json state --jq .state)" = MERGED ] ||

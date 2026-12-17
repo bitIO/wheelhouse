@@ -31,7 +31,10 @@ case "$1 $2" in
         fi
         fixture "body-$3" ;;
       *"--json state,labels"*) fixture "info-$3" ;;
-      *"--json labels"*) fixture "labels-$3" ;;
+      *"--json labels"*)
+        # hold-before-merge: the story gets `needs-human` after both phases (third labels read)
+        echo x >>"$FAKE/label-reads"
+        if [ -f "$FAKE/hold-before-merge" ] && [ "$(wc -l <"$FAKE/label-reads")" -ge 3 ]; then echo needs-human; else fixture "labels-$3"; fi ;;
       *"--json state"*) fixture "state-$3" ;;
     esac ;;
   "pr list") fixture pr ;;
@@ -40,6 +43,7 @@ case "$1 $2" in
       *headRefOid*)
         # head-moves: the PR gets a new commit after the runner captured the first one
         echo x >>"$FAKE/head-reads"
+        [ -f "$FAKE/head-read-fails" ] && [ "$(wc -l <"$FAKE/head-reads")" -gt 1 ] && exit 1
         if [ -f "$FAKE/head-moves" ] && [ "$(wc -l <"$FAKE/head-reads")" -gt 1 ]; then echo def456; else echo abc123; fi ;;
       *"--json state"*) if [ -f "$FAKE/pr-state" ]; then cat "$FAKE/pr-state"; else echo MERGED; fi ;;
     esac ;;
@@ -285,6 +289,23 @@ scenario head-moves
 run
 check "21 no merge" lacks gh.log "pr merge"
 check "21 says why" has gh.log "got new commits while its checks ran"
+
+# Added after CodeRabbit's third review of #46 (2026-12-17):
+
+# 22. reading the PR's head fails after the checks: a runner error, not a needs-human
+scenario head-read-fails
+: >"$FAKE/head-read-fails"
+run
+check "22 exits 2" test "$(cat "$FAKE/rc")" = 2
+check "22 no merge" lacks gh.log "pr merge"
+check "22 no needs-human" lacks gh.log "needs-human"
+
+# 23. a person puts the story on hold while the checks run: merges nothing
+scenario hold
+: >"$FAKE/hold-before-merge"
+run
+check "23 no merge" lacks gh.log "pr merge"
+check "23 says why" has gh.log "while its checks ran."
 
 printf '%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
