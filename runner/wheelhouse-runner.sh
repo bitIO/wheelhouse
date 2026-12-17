@@ -202,7 +202,12 @@ PR=$1
 HEAD_SHA=$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid) || fail "gh could not read PR #$PR"
 deadline=$(($(date +%s) + CI_TIMEOUT_MIN * 60))
 while :; do
-  buckets=" $(gh pr checks "$PR" -R "$REPO" --json bucket --jq '[.[].bucket] | join(" ")' 2>/dev/null) "
+  # Checks of the captured commit, not of whatever the PR's head is now: check runs plus commit statuses.
+  buckets=" $(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] |
+      if .status != "completed" then "pending"
+      elif (.conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped") then "pass"
+      else "fail" end] | join(" ")' 2>/dev/null) $(gh api "repos/$REPO/commits/$HEAD_SHA/status" --jq '[.statuses[] |
+      if .state == "success" then "pass" elif .state == "pending" then "pending" else "fail" end] | join(" ")' 2>/dev/null) "
   case "$buckets" in
     *" fail "* | *" cancel "*) escalate "CI is red on PR #$PR." ;;
     *" pending "*) ;;

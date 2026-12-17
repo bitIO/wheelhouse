@@ -49,7 +49,8 @@ case "$1 $2" in
     esac ;;
   "pr merge") [ -f "$FAKE/merge-fails" ] && exit 1 ;;
   api\ repos/*/issues/*) n=${2##*/}; if [ -f "$FAKE/assoc-$n" ]; then cat "$FAKE/assoc-$n"; else echo OWNER; fi ;;
-  "pr checks") fixture checks ;;
+  api\ repos/*/commits/*/check-runs) fixture checks ;;
+  api\ repos/*/commits/*/status) fixture statuses ;;
 esac
 exit 0
 EOF
@@ -306,6 +307,17 @@ scenario hold
 run
 check "23 no merge" lacks gh.log "pr merge"
 check "23 says why" has gh.log "while its checks ran."
+
+# 24. the checks are read for the captured commit, so a head that moves and comes back can't lend its results
+scenario sha-bound
+run
+check "24 check runs of the captured commit" has gh.log "api repos/o/r/commits/abc123/check-runs"
+check "24 statuses of the captured commit" has gh.log "api repos/o/r/commits/abc123/status"
+check "24 never the PR's current checks" lacks gh.log "pr checks"
+scenario red-status
+printf 'fail\n' >"$FAKE/statuses"
+run
+check "24 a red commit status blocks the merge" lacks gh.log "pr merge"
 
 printf '%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
