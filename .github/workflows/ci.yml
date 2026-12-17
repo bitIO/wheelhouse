@@ -25,7 +25,7 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then brew install shellcheck; fi
           python3 -m pip install --quiet pyyaml || python3 -m pip install --quiet --break-system-packages pyyaml
       - name: Shellcheck
-        run: shellcheck setup/*.sh scripts/*.sh skills/*/*/scripts/*.sh
+        run: shellcheck setup/*.sh scripts/*.sh skills/*/*/scripts/*.sh runner/*.sh
       - name: Validate skills and agents
         run: bash scripts/validate.sh
       - name: Validator negative tests
@@ -34,5 +34,7 @@ jobs:
         run: bash scripts/test-install.sh
       - name: Skill scanner tests
         run: bash scripts/test-scan.sh
+      - name: Runner tests
+        run: bash scripts/test-runner.sh
       - name: Plugin agents are up to date
         run: bash scripts/build-plugin.sh --check

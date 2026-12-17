@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Tests for runner/wheelhouse-runner.sh with fake `gh` and `herdr` on the PATH.
+# The fakes log every call and answer from fixture files, so each test checks the
+# runner's decisions (which story, which commands, merge or escalate) without a network.
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+RUNNER="$REPO/runner/wheelhouse-runner.sh"
+WORK="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'rm -rf "$WORK"' EXIT
+passed=0
+failed=0
+
+mkdir -p "$WORK/bin"
+
+# Fake gh: logs one line per call to $FAKE/gh.log and answers from $FAKE/<fixture>.
+cat >"$WORK/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s ' "$@" | tr '\n' '|' >>"$FAKE/gh.log"; printf '\n' >>"$FAKE/gh.log"
+[ -f "$FAKE/gh-fail" ] && exit 1
+fixture() { if [ -f "$FAKE/$1" ]; then cat "$FAKE/$1"; fi; }
+case "$1 $2" in
+  "issue list") fixture epics ;;
+  "issue view")
+    case "$*" in
+      *"--json body"*) fixture "body-$3" ;;
+      *"--json state,labels"*) fixture "info-$3" ;;
+      *"--json labels"*) fixture "labels-$3" ;;
+      *"--json state"*) fixture "state-$3" ;;
+    esac ;;
+  "pr list") fixture pr ;;
+  api\ repos/*/issues/*) n=${2##*/}; if [ -f "$FAKE/assoc-$n" ]; then cat "$FAKE/assoc-$n"; else echo OWNER; fi ;;
+  "pr checks") fixture checks ;;
+esac
+exit 0
+EOF
+
+# Fake herdr: logs one line per call to $FAKE/herdr.log; failures are switched on by fixture files.
+cat >"$WORK/bin/herdr" <<'EOF'
+#!/usr/bin/env bash
+printf '%s ' "$@" >>"$FAKE/herdr.log"; printf '\n' >>"$FAKE/herdr.log"
+case "$1 $2" in
+  "status server") [ -f "$FAKE/herdr-down" ] && exit 1; echo '{"server":"running"}' ;;
+  "workspace create") echo '{"result":{"workspace":{"workspace_id":"w9","label":"x"},"tab":{"tab_id":"w9:t1"},"root_pane":{"pane_id":"w9:p1","workspace_id":"w9"}}}' ;;
+  "agent prompt")
+    if [ -f "$FAKE/prompt-timeout" ]; then echo '{"error":{"code":"timeout","message":"timed out"}}' >&2; exit 1; fi
+    printf '{"result":{"agent":{"name":"%s","agent_status":"%s"}}}\n' "$3" "$(cat "$FAKE/agent-status" 2>/dev/null || echo idle)" ;;
+esac
+exit 0
+EOF
+chmod +x "$WORK/bin/gh" "$WORK/bin/herdr"
+
+# scenario NAME: a fresh fixture directory with an autopilot epic #20 whose only open story is #13
+# and a green PR #7 that closes it. Tests then change the fixtures they care about.
+scenario() {
+  FAKE="$WORK/$1"
+  mkdir -p "$FAKE"
+  : >"$FAKE/gh.log"
+  : >"$FAKE/herdr.log"
+  printf '20\n' >"$FAKE/epics"
+  printf '## Stories\n- [ ] #13 Shout the greeting (risk: low)\n' >"$FAKE/body-20"
+  printf 'OPEN story\n' >"$FAKE/info-13"
+  printf 'CLOSED\n' >"$FAKE/state-13"
+  printf '7\n' >"$FAKE/pr"
+  printf 'pass pass\n' >"$FAKE/checks"
+  export FAKE
+}
+
+run() {
+  local token=test-session-token
+  [ -f "$FAKE/no-token" ] && token=""
+  PATH="$WORK/bin:$PATH" WHEELHOUSE_RUNNER_CI_POLL=0 WHEELHOUSE_SESSION_TOKEN="$token" \
+    bash "$RUNNER" --repo o/r --workdir "$WORK" >"$FAKE/out" 2>&1
+  echo $? >"$FAKE/rc"
+}
+
+# check NAME CONDITION_COMMAND...: counts a pass when the command succeeds.
+check() {
+  local name=$1
+  shift
+  if "$@"; then passed=$((passed + 1)); else
+    printf 'FAIL: %s\n  gh: %s\n  herdr: %s\n  out: %s\n' "$name" "$(cat "$FAKE/gh.log")" "$(cat "$FAKE/herdr.log")" "$(cat "$FAKE/out")"
+    failed=$((failed + 1))
+  fi
+}
+has() { grep -qF -- "$2" "$FAKE/$1"; }
+lacks() { ! grep -qF -- "$2" "$FAKE/$1"; }
+line_of() { grep -nF -- "$2" "$FAKE/$1" | head -n 1 | cut -d: -f1; }
+
+# 1. ignores a repo with no `autopilot` epic: starts no session, merges nothing
+scenario no-epic
+: >"$FAKE/epics"
+run
+check "1 no epic: no session" test ! -s "$FAKE/herdr.log"
+check "1 no epic: no merge" lacks gh.log "pr merge"
+
+# 2. picks the first open, unticked story of the `autopilot` epic
+scenario pick
+printf '## Stories\n- [x] #10 Done\n- [ ] #11 Closed but unticked\n- [ ] #12 Waiting for a human\n- [ ] #13 Next\n- [ ] #14 Later\n' >"$FAKE/body-20"
+printf 'CLOSED \n' >"$FAKE/info-11"
+printf 'OPEN story,needs-human\n' >"$FAKE/info-12"
+printf 'OPEN story\n' >"$FAKE/info-14"
+run
+check "2 picks #13" has herdr.log "agent prompt wh-13 /story #13 unattended"
+for n in 10 11 12 14; do check "2 skips #$n" lacks herdr.log "#$n "; done
+
+# 3. starts Claude Code in a herdr pane and sends `/story #n` then `/deliver #n` with the
+#    unattended argument, every wait with a timeout
+scenario session
+run
+check "3 workspace in the workdir, no focus" has herdr.log "workspace create --cwd $WORK --label wheelhouse #13 --no-focus"
+check "3 starts Claude Code in that pane" has herdr.log "agent start wh-13 --kind claude --pane w9:p1 -- --dangerously-skip-permissions"
+check "3 sends /story with a timeout" has herdr.log "agent prompt wh-13 /story #13 unattended --wait --timeout "
+check "3 sends /deliver with a timeout" has herdr.log "agent prompt wh-13 /deliver #13 unattended --wait --timeout "
+check "3 /story before /deliver" test "$(line_of herdr.log "/story #13")" -lt "$(line_of herdr.log "/deliver #13")"
+
+# 4. green PR: merges it, ticks the story in the epic, closes it and comments engine, driver and outcome
+scenario green
+printf 'OPEN\n' >"$FAKE/state-13"
+run
+check "4 exits 0" test "$(cat "$FAKE/rc")" = 0
+check "4 merges PR #7" has gh.log "pr merge 7 -R o/r --squash"
+check "4 ticks #13 in the epic" has gh.log "- [x] #13 Shout the greeting"
+check "4 closes #13" has gh.log "issue close 13 -R o/r"
+check "4 comments the outcome" has gh.log "engine: claude · driver: herdr · outcome: merged"
+check "4 no needs-human" lacks gh.log "needs-human"
+
+# 5. red CI: merges nothing, labels `needs-human` and comments the reason
+scenario red
+printf 'fail pass\n' >"$FAKE/checks"
+run
+check "5 no merge" lacks gh.log "pr merge"
+check "5 labels needs-human" has gh.log "issue edit 13 -R o/r --add-label needs-human"
+check "5 says why" has gh.log "CI is red on PR #7"
+check "5 exits non-zero" test "$(cat "$FAKE/rc")" != 0
+
+# 6. no PR after the session: labels `needs-human` with the reason
+scenario no-pr
+: >"$FAKE/pr"
+run
+check "6 no merge" lacks gh.log "pr merge"
+check "6 labels needs-human" has gh.log "issue edit 13 -R o/r --add-label needs-human"
+check "6 says why" has gh.log "without an open PR that closes #13"
+
+# 7. herdr unreachable or a wait times out: labels `needs-human`, merges nothing
+scenario herdr-down
+: >"$FAKE/herdr-down"
+run
+check "7 herdr down: no session" lacks herdr.log "workspace create"
+check "7 herdr down: labels needs-human" has gh.log "issue edit 13 -R o/r --add-label needs-human"
+check "7 herdr down: says why" has gh.log "herdr does not answer"
+check "7 herdr down: no merge" lacks gh.log "pr merge"
+scenario timeout
+: >"$FAKE/prompt-timeout"
+run
+check "7 timeout: labels needs-human" has gh.log "issue edit 13 -R o/r --add-label needs-human"
+check "7 timeout: says which phase" has gh.log "\`/story\` did not finish"
+check "7 timeout: no /deliver" lacks herdr.log "/deliver"
+check "7 timeout: no merge" lacks gh.log "pr merge"
+
+# Added after review round 1 (pending the owner's approval of the amended list):
+
+# 11. a session that stops and labels the story `needs-human`: no next phase, merges nothing
+scenario session-stops
+printf 'needs-human\n' >"$FAKE/labels-13"
+run
+check "11 sends /story" has herdr.log "/story #13 unattended"
+check "11 no /deliver" lacks herdr.log "/deliver"
+check "11 no merge" lacks gh.log "pr merge"
+check "11 says why" has gh.log "The session stopped during \`/story\`"
+
+# 12. an agent left waiting at a question or approval: labels `needs-human` with that reason
+scenario blocked
+printf 'blocked\n' >"$FAKE/agent-status"
+run
+check "12 no /deliver" lacks herdr.log "/deliver"
+check "12 no merge" lacks gh.log "pr merge"
+check "12 says why" has gh.log "waiting at a question or an approval"
+
+# 13. gh failing (auth, network): an error exit, no session, no silent "nothing to do"
+scenario gh-fails
+: >"$FAKE/gh-fail"
+run
+check "13 exits 2" test "$(cat "$FAKE/rc")" = 2
+check "13 no session" test ! -s "$FAKE/herdr.log"
+check "13 says so" grep -qF "gh could not list" "$FAKE/out"
+
+# Added for option B, the owner's security choice (2026-12-17):
+
+# 14. ignores an epic or a story written by an outsider (not OWNER, MEMBER or COLLABORATOR)
+scenario outsider-epic
+printf 'NONE\n' >"$FAKE/assoc-20"
+run
+check "14 outsider epic: no session" test ! -s "$FAKE/herdr.log"
+check "14 outsider epic: no merge" lacks gh.log "pr merge"
+scenario outsider-story
+printf '## Stories\n- [ ] #13 From an outsider\n- [ ] #14 From the owner\n' >"$FAKE/body-20"
+printf 'NONE\n' >"$FAKE/assoc-13"
+printf 'OPEN story\n' >"$FAKE/info-14"
+run
+check "14 outsider story: skipped" lacks herdr.log "#13 "
+check "14 outsider story: picks the next" has herdr.log "/story #14 unattended"
+
+# 15. with a token limited to the repo, the session gets it for gh and git; without one, a warning
+# (Owner, 2026-12-17: the limited token is optional for now; without it the run goes on with a warning.)
+scenario no-token
+: >"$FAKE/no-token"
+run
+check "15 no token: still delivers" has gh.log "pr merge 7 -R o/r --squash"
+check "15 no token: warns" grep -qF "no WHEELHOUSE_SESSION_TOKEN" "$FAKE/out"
+check "15 no token: no token passed" lacks herdr.log "GH_TOKEN"
+scenario token
+run
+check "15 token: gh in the session uses it" has herdr.log "--env GH_TOKEN=test-session-token"
+check "15 token: git uses gh's credentials" has herdr.log "--env GIT_CONFIG_KEY_0=credential.helper --env GIT_CONFIG_VALUE_0= --env GIT_CONFIG_KEY_1=credential.helper --env GIT_CONFIG_VALUE_1=!gh auth git-credential"
+
+# Added after the owner's question about apps and outsiders writing on PRs (2026-12-17):
+
+# 16. only a PR from a branch of the repo counts, never a fork PR that says it closes the story
+#     (the fake gh can't run jq, so this checks the query the runner sends)
+scenario fork-pr
+run
+check "16 asks whether the PR comes from a fork" has gh.log "isCrossRepository"
+check "16 keeps only same-repo PRs" has gh.log ".isCrossRepository == false and any(.closingIssuesReferences[]; .number == 13)"
+
+printf '%d passed, %d failed\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]

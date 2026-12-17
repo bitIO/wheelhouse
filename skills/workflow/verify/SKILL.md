@@ -80,4 +80,5 @@ On PASS or PASS_WITH_NOTES, the session that called the reviewer (never the revi
   <notes, or "No findings">
   ```
 
+- When `deliver` runs unattended (its arguments include `unattended`), that run's approval is the yes: push and open the PR without asking.
 - On my yes: `git push -u origin HEAD`, then `gh pr create --base <base> --title '<title>' --body-file <file>`, and give me the link. The title comes from the issue: single-quote it (escape any `'`) so the shell never expands it.
