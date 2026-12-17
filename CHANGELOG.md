@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/bitIO/wheelhouse/compare/v0.7.1...v0.8.0) (2026-12-17)
+
+
+### Features
+
+* add an experimental unattended runner (walking skeleton) ([#46](https://github.com/bitIO/wheelhouse/issues/46)) ([c6ba172](https://github.com/bitIO/wheelhouse/commit/c6ba172893e0ada2209efba6ae6ca0fac5ba1d71))
+
 ## [0.7.1](https://github.com/bitIO/wheelhouse/compare/v0.7.0...v0.7.1) (2026-11-18)
 
 
