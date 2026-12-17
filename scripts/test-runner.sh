@@ -37,7 +37,10 @@ case "$1 $2" in
   "pr list") fixture pr ;;
   "pr view")
     case "$*" in
-      *headRefOid*) if [ -f "$FAKE/head" ]; then cat "$FAKE/head"; else echo abc123; fi ;;
+      *headRefOid*)
+        # head-moves: the PR gets a new commit after the runner captured the first one
+        echo x >>"$FAKE/head-reads"
+        if [ -f "$FAKE/head-moves" ] && [ "$(wc -l <"$FAKE/head-reads")" -gt 1 ]; then echo def456; else echo abc123; fi ;;
       *"--json state"*) if [ -f "$FAKE/pr-state" ]; then cat "$FAKE/pr-state"; else echo MERGED; fi ;;
     esac ;;
   "pr merge") [ -f "$FAKE/merge-fails" ] && exit 1 ;;
@@ -233,7 +236,9 @@ check "15 token: git uses gh's credentials" has herdr.log "--env GIT_CONFIG_KEY_
 scenario fork-pr
 run
 check "16 asks whether the PR comes from a fork" has gh.log "isCrossRepository"
-check "16 keeps only same-repo PRs" has gh.log ".isCrossRepository == false and any(.closingIssuesReferences[]; .number == 13)"
+check "16 keeps only same-repo PRs" has gh.log ".isCrossRepository == false and any(.closingIssuesReferences[]; .number == 13"
+check "16 the closed issue must be in this repo" has gh.log '(.repository.owner.login + "/" + .repository.name) | ascii_downcase) == ("o/r" | ascii_downcase)'
+
 
 # Added after CodeRabbit's review of #46 (2026-12-17):
 
@@ -254,6 +259,7 @@ scenario queued
 printf 'OPEN\n' >"$FAKE/pr-state"
 run
 check "18 queued: says why" has gh.log "is not merged yet"
+check "18 queued: says it may still merge" has gh.log "GitHub may still merge it on its own"
 check "18 queued: epic untouched" lacks gh.log "- [x] #13"
 
 # 19. bookkeeping after a merge fails: says the PR is merged, never "Nothing was merged"
@@ -270,6 +276,15 @@ scenario bad-timeout
 PATH="$WORK/bin:$PATH" WHEELHOUSE_SESSION_TOKEN=t bash "$RUNNER" --repo o/r --workdir "$WORK" --ci-timeout 08 >"$FAKE/out" 2>&1
 check "20 exits 2" test $? = 2
 check "20 no GitHub calls" test ! -s "$FAKE/gh.log"
+
+# Added after CodeRabbit's second review of #46 (2026-12-17):
+
+# 21. a new commit lands on the PR while its checks run: merges nothing
+scenario head-moves
+: >"$FAKE/head-moves"
+run
+check "21 no merge" lacks gh.log "pr merge"
+check "21 says why" has gh.log "got new commits while its checks ran"
 
 printf '%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

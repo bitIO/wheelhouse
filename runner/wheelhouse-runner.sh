@@ -83,10 +83,9 @@ runner_comment() {
   printf '**Runner** · engine: %s · driver: %s · outcome: %s\n\n%s\n' "$ENGINE" "$DRIVER" "$1" "$2"
 }
 
-# escalate DETAIL [MERGED]: label the story `needs-human`, say why, and stop.
+# escalate DETAIL [CLOSING]: label the story `needs-human`, say why, and stop. CLOSING defaults to "Nothing was merged."
 escalate() {
-  local tail="Nothing was merged."
-  [ -n "${2:-}" ] && tail="PR #$2 is already merged; finish the bookkeeping by hand."
+  local tail="${2:-Nothing was merged.}"
   gh label create needs-human -R "$REPO" --color D93F0B --description "The runner stopped and needs a human" >/dev/null 2>&1 || true
   gh issue edit "$STORY" -R "$REPO" --add-label needs-human >/dev/null
   gh issue comment "$STORY" -R "$REPO" --body "$(runner_comment needs-human "$1 $tail")" >/dev/null
@@ -191,7 +190,7 @@ phase /deliver "$DELIVER_TIMEOUT_MIN"
 # 4. The outcome, from GitHub only: an open PR that closes the story, with green checks.
 # Only PRs from a branch of this repo count: anyone can open a fork PR that says "Closes #n".
 PRS=$(gh pr list -R "$REPO" --state open --json number,isCrossRepository,closingIssuesReferences \
-  --jq "map(select(.isCrossRepository == false and any(.closingIssuesReferences[]; .number == $STORY))) | .[].number") ||
+  --jq "map(select(.isCrossRepository == false and any(.closingIssuesReferences[]; .number == $STORY and ((.repository.owner.login + \"/\" + .repository.name) | ascii_downcase) == (\"$REPO\" | ascii_downcase)))) | .[].number") ||
   fail "gh could not list the PRs of $REPO"
 # shellcheck disable=SC2086 # split the PR numbers into words on purpose
 set -- $PRS
@@ -199,6 +198,8 @@ set -- $PRS
 [ $# -eq 1 ] || escalate "More than one open PR closes #$STORY ($*): the runner won't guess which one."
 PR=$1
 
+# The checks and the merge must be about the same commit: capture it first.
+HEAD_SHA=$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid) || fail "gh could not read PR #$PR"
 deadline=$(($(date +%s) + CI_TIMEOUT_MIN * 60))
 while :; do
   buckets=" $(gh pr checks "$PR" -R "$REPO" --json bucket --jq '[.[].bucket] | join(" ")' 2>/dev/null) "
@@ -213,19 +214,21 @@ while :; do
 done
 
 # 5. Merge exactly the commit whose checks passed, confirm it, then tick, close and report.
-HEAD_SHA=$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid) || fail "gh could not read PR #$PR"
+[ "$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid)" = "$HEAD_SHA" ] ||
+  escalate "PR #$PR got new commits while its checks ran."
 gh pr merge "$PR" -R "$REPO" --squash --match-head-commit "$HEAD_SHA" >/dev/null ||
   escalate "\`gh pr merge $PR\` failed (the PR may have changed after its checks passed)."
 [ "$(gh pr view "$PR" -R "$REPO" --json state --jq .state)" = MERGED ] ||
-  escalate "PR #$PR was accepted for merging but is not merged yet (a merge queue?)."
+  escalate "PR #$PR was accepted for merging but is not merged yet (a merge queue?)." \
+    "GitHub may still merge it on its own: check PR #$PR before doing anything."
 body=$(gh issue view "$EPIC" -R "$REPO" --json body --jq .body) ||
-  escalate "Could not read epic #$EPIC to tick #$STORY." "$PR"
+  escalate "Could not read epic #$EPIC to tick #$STORY." "PR #$PR is already merged; finish the bookkeeping by hand."
 ticked=$(printf '%s\n' "$body" | sed "s/^- \[ \] #$STORY\$/- [x] #$STORY/; s/^- \[ \] #$STORY\([^0-9]\)/- [x] #$STORY\1/")
 if [ -n "$body" ] && [ "$ticked" != "$body" ]; then
-  gh issue edit "$EPIC" -R "$REPO" --body "$ticked" >/dev/null || escalate "Could not tick #$STORY in epic #$EPIC." "$PR"
+  gh issue edit "$EPIC" -R "$REPO" --body "$ticked" >/dev/null || escalate "Could not tick #$STORY in epic #$EPIC." "PR #$PR is already merged; finish the bookkeeping by hand."
 fi
 if [ "$(gh issue view "$STORY" -R "$REPO" --json state --jq .state)" != CLOSED ]; then
-  gh issue close "$STORY" -R "$REPO" >/dev/null || escalate "Could not close #$STORY." "$PR"
+  gh issue close "$STORY" -R "$REPO" >/dev/null || escalate "Could not close #$STORY." "PR #$PR is already merged; finish the bookkeeping by hand."
 fi
 gh issue comment "$STORY" -R "$REPO" --body "$(runner_comment merged "PR #$PR merged (squash) with its checks green. Ticked in epic #$EPIC.")" >/dev/null ||
   log "story #$STORY: merged, but the outcome comment failed"
