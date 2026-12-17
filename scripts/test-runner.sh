@@ -23,12 +23,24 @@ case "$1 $2" in
   "issue list") fixture epics ;;
   "issue view")
     case "$*" in
-      *"--json body"*) fixture "body-$3" ;;
+      *"--json body"*)
+        # epic-read-fails: the epic reads fine the first time (story pick) and fails after the merge
+        if [ -f "$FAKE/epic-read-fails" ]; then
+          echo x >>"$FAKE/body-reads"
+          [ "$(wc -l <"$FAKE/body-reads")" -gt 1 ] && exit 1
+        fi
+        fixture "body-$3" ;;
       *"--json state,labels"*) fixture "info-$3" ;;
       *"--json labels"*) fixture "labels-$3" ;;
       *"--json state"*) fixture "state-$3" ;;
     esac ;;
   "pr list") fixture pr ;;
+  "pr view")
+    case "$*" in
+      *headRefOid*) if [ -f "$FAKE/head" ]; then cat "$FAKE/head"; else echo abc123; fi ;;
+      *"--json state"*) if [ -f "$FAKE/pr-state" ]; then cat "$FAKE/pr-state"; else echo MERGED; fi ;;
+    esac ;;
+  "pr merge") [ -f "$FAKE/merge-fails" ] && exit 1 ;;
   api\ repos/*/issues/*) n=${2##*/}; if [ -f "$FAKE/assoc-$n" ]; then cat "$FAKE/assoc-$n"; else echo OWNER; fi ;;
   "pr checks") fixture checks ;;
 esac
@@ -119,7 +131,7 @@ scenario green
 printf 'OPEN\n' >"$FAKE/state-13"
 run
 check "4 exits 0" test "$(cat "$FAKE/rc")" = 0
-check "4 merges PR #7" has gh.log "pr merge 7 -R o/r --squash"
+check "4 merges PR #7" has gh.log "pr merge 7 -R o/r --squash --match-head-commit abc123"
 check "4 ticks #13 in the epic" has gh.log "- [x] #13 Shout the greeting"
 check "4 closes #13" has gh.log "issue close 13 -R o/r"
 check "4 comments the outcome" has gh.log "engine: claude · driver: herdr · outcome: merged"
@@ -206,7 +218,7 @@ check "14 outsider story: picks the next" has herdr.log "/story #14 unattended"
 scenario no-token
 : >"$FAKE/no-token"
 run
-check "15 no token: still delivers" has gh.log "pr merge 7 -R o/r --squash"
+check "15 no token: still delivers" has gh.log "pr merge 7 -R o/r --squash --match-head-commit abc123"
 check "15 no token: warns" grep -qF "no WHEELHOUSE_SESSION_TOKEN" "$FAKE/out"
 check "15 no token: no token passed" lacks herdr.log "GH_TOKEN"
 scenario token
@@ -222,6 +234,42 @@ scenario fork-pr
 run
 check "16 asks whether the PR comes from a fork" has gh.log "isCrossRepository"
 check "16 keeps only same-repo PRs" has gh.log ".isCrossRepository == false and any(.closingIssuesReferences[]; .number == 13)"
+
+# Added after CodeRabbit's review of #46 (2026-12-17):
+
+# 17. two candidate PRs: merges nothing and asks
+scenario two-prs
+printf '7\n8\n' >"$FAKE/pr"
+run
+check "17 no merge" lacks gh.log "pr merge"
+check "17 says why" has gh.log "More than one open PR closes #13 (7 8)"
+
+# 18. the PR changed after its checks or sits in a merge queue: needs-human, nothing ticked
+scenario merge-fails
+: >"$FAKE/merge-fails"
+run
+check "18 merge refused: says why" has gh.log "may have changed after its checks passed"
+check "18 merge refused: epic untouched" lacks gh.log "- [x] #13"
+scenario queued
+printf 'OPEN\n' >"$FAKE/pr-state"
+run
+check "18 queued: says why" has gh.log "is not merged yet"
+check "18 queued: epic untouched" lacks gh.log "- [x] #13"
+
+# 19. bookkeeping after a merge fails: says the PR is merged, never "Nothing was merged"
+scenario epic-read-fails
+: >"$FAKE/epic-read-fails"
+run
+check "19 merged first" has gh.log "pr merge 7"
+check "19 says the PR is merged" has gh.log "PR #7 is already merged"
+check "19 never claims nothing was merged" lacks gh.log "Nothing was merged"
+check "19 epic body not overwritten" lacks gh.log "issue edit 20"
+
+# 20. invalid timeouts are rejected before any work
+scenario bad-timeout
+PATH="$WORK/bin:$PATH" WHEELHOUSE_SESSION_TOKEN=t bash "$RUNNER" --repo o/r --workdir "$WORK" --ci-timeout 08 >"$FAKE/out" 2>&1
+check "20 exits 2" test $? = 2
+check "20 no GitHub calls" test ! -s "$FAKE/gh.log"
 
 printf '%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

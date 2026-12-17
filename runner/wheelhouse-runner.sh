@@ -59,6 +59,9 @@ if [ -z "$REPO" ] || [ -z "$WORKDIR" ]; then
   usage >&2
   exit 2
 fi
+for t in "$STORY_TIMEOUT_MIN" "$DELIVER_TIMEOUT_MIN" "$CI_TIMEOUT_MIN"; do
+  case "$t" in '' | *[!0-9]* | 0*) printf 'timeouts must be whole minutes, 1 or more (got "%s")\n' "$t" >&2; exit 2 ;; esac
+done
 SESSION_TOKEN=${WHEELHOUSE_SESSION_TOKEN:-}
 if [ -z "$SESSION_TOKEN" ]; then
   printf '[runner] warning: no WHEELHOUSE_SESSION_TOKEN, so the session uses your own GitHub access\n' >&2
@@ -80,11 +83,13 @@ runner_comment() {
   printf '**Runner** · engine: %s · driver: %s · outcome: %s\n\n%s\n' "$ENGINE" "$DRIVER" "$1" "$2"
 }
 
-# escalate DETAIL: label the story `needs-human`, say why, and stop.
+# escalate DETAIL [MERGED]: label the story `needs-human`, say why, and stop.
 escalate() {
+  local tail="Nothing was merged."
+  [ -n "${2:-}" ] && tail="PR #$2 is already merged; finish the bookkeeping by hand."
   gh label create needs-human -R "$REPO" --color D93F0B --description "The runner stopped and needs a human" >/dev/null 2>&1 || true
   gh issue edit "$STORY" -R "$REPO" --add-label needs-human >/dev/null
-  gh issue comment "$STORY" -R "$REPO" --body "$(runner_comment needs-human "$1 Nothing was merged.")" >/dev/null
+  gh issue comment "$STORY" -R "$REPO" --body "$(runner_comment needs-human "$1 $tail")" >/dev/null
   log "story #$STORY: needs-human: $1"
   exit 1
 }
@@ -168,8 +173,11 @@ stopped_by_session() {
 # phase COMMAND TIMEOUT_MIN: send the command, wait until the agent settles, and stop on anything but a clean finish.
 phase() {
   local out
-  out=$(herdr agent prompt "$AGENT" "$1 #$STORY unattended" --wait --timeout $(($2 * 60000)) 2>&1) ||
-    escalate "\`$1\` did not finish (herdr: $(printf '%s' "$out" | json_field code), limit $2 min) in $AGENT, workspace $WS_ID."
+  if ! out=$(herdr agent prompt "$AGENT" "$1 #$STORY unattended" --wait --timeout $(($2 * 60000)) 2>&1); then
+    local stopped="It was interrupted."
+    herdr agent send-keys "$AGENT" Escape >/dev/null 2>&1 || stopped="It could not be interrupted and may still be running."
+    escalate "\`$1\` did not finish (herdr: $(printf '%s' "$out" | json_field code), limit $2 min) in $AGENT, workspace $WS_ID. $stopped"
+  fi
   if [ "$(printf '%s' "$out" | json_field agent_status)" = blocked ]; then
     escalate "\`$1\` is waiting at a question or an approval in $AGENT, workspace $WS_ID."
   fi
@@ -182,9 +190,14 @@ phase /deliver "$DELIVER_TIMEOUT_MIN"
 
 # 4. The outcome, from GitHub only: an open PR that closes the story, with green checks.
 # Only PRs from a branch of this repo count: anyone can open a fork PR that says "Closes #n".
-PR=$(gh pr list -R "$REPO" --state open --json number,isCrossRepository,closingIssuesReferences \
-  --jq "map(select(.isCrossRepository == false and any(.closingIssuesReferences[]; .number == $STORY))) | .[0].number // empty")
-[ -n "$PR" ] || escalate "The session ended without an open PR that closes #$STORY."
+PRS=$(gh pr list -R "$REPO" --state open --json number,isCrossRepository,closingIssuesReferences \
+  --jq "map(select(.isCrossRepository == false and any(.closingIssuesReferences[]; .number == $STORY))) | .[].number") ||
+  fail "gh could not list the PRs of $REPO"
+# shellcheck disable=SC2086 # split the PR numbers into words on purpose
+set -- $PRS
+[ $# -gt 0 ] || escalate "The session ended without an open PR that closes #$STORY."
+[ $# -eq 1 ] || escalate "More than one open PR closes #$STORY ($*): the runner won't guess which one."
+PR=$1
 
 deadline=$(($(date +%s) + CI_TIMEOUT_MIN * 60))
 while :; do
@@ -199,13 +212,22 @@ while :; do
   sleep "$CI_POLL_SEC"
 done
 
-# 5. Merge, tick the story in the epic, close it and report.
-gh pr merge "$PR" -R "$REPO" --squash >/dev/null || escalate "\`gh pr merge $PR\` failed."
-body=$(gh issue view "$EPIC" -R "$REPO" --json body --jq .body)
-gh issue edit "$EPIC" -R "$REPO" --body "$(printf '%s\n' "$body" | sed "s/^- \[ \] #$STORY\$/- [x] #$STORY/; s/^- \[ \] #$STORY\([^0-9]\)/- [x] #$STORY\1/")" >/dev/null
-if [ "$(gh issue view "$STORY" -R "$REPO" --json state --jq .state)" != CLOSED ]; then
-  gh issue close "$STORY" -R "$REPO" >/dev/null
+# 5. Merge exactly the commit whose checks passed, confirm it, then tick, close and report.
+HEAD_SHA=$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid) || fail "gh could not read PR #$PR"
+gh pr merge "$PR" -R "$REPO" --squash --match-head-commit "$HEAD_SHA" >/dev/null ||
+  escalate "\`gh pr merge $PR\` failed (the PR may have changed after its checks passed)."
+[ "$(gh pr view "$PR" -R "$REPO" --json state --jq .state)" = MERGED ] ||
+  escalate "PR #$PR was accepted for merging but is not merged yet (a merge queue?)."
+body=$(gh issue view "$EPIC" -R "$REPO" --json body --jq .body) ||
+  escalate "Could not read epic #$EPIC to tick #$STORY." "$PR"
+ticked=$(printf '%s\n' "$body" | sed "s/^- \[ \] #$STORY\$/- [x] #$STORY/; s/^- \[ \] #$STORY\([^0-9]\)/- [x] #$STORY\1/")
+if [ -n "$body" ] && [ "$ticked" != "$body" ]; then
+  gh issue edit "$EPIC" -R "$REPO" --body "$ticked" >/dev/null || escalate "Could not tick #$STORY in epic #$EPIC." "$PR"
 fi
-gh issue comment "$STORY" -R "$REPO" --body "$(runner_comment merged "PR #$PR merged (squash) with its checks green. Ticked in epic #$EPIC.")" >/dev/null
+if [ "$(gh issue view "$STORY" -R "$REPO" --json state --jq .state)" != CLOSED ]; then
+  gh issue close "$STORY" -R "$REPO" >/dev/null || escalate "Could not close #$STORY." "$PR"
+fi
+gh issue comment "$STORY" -R "$REPO" --body "$(runner_comment merged "PR #$PR merged (squash) with its checks green. Ticked in epic #$EPIC.")" >/dev/null ||
+  log "story #$STORY: merged, but the outcome comment failed"
 herdr workspace close "$WS_ID" >/dev/null 2>&1 || true
 log "story #$STORY: merged PR #$PR"
