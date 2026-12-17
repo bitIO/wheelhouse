@@ -203,12 +203,15 @@ HEAD_SHA=$(gh pr view "$PR" -R "$REPO" --json headRefOid --jq .headRefOid) || fa
 deadline=$(($(date +%s) + CI_TIMEOUT_MIN * 60))
 while :; do
   # Checks of the captured commit, not of whatever the PR's head is now: check runs plus commit statuses.
-  # Every page counts: --paginate runs the filter per page, so the pages are joined with spaces.
-  buckets=" $(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] |
+  # Every page counts (--paginate runs the filter per page). A failed read stops the run: no merge on half the picture.
+  runs=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs" --jq '[.check_runs[] |
       if .status != "completed" then "pending"
       elif (.conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped") then "pass"
-      else "fail" end] | join(" ")' 2>/dev/null | tr '\n' ' ') $(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/status" --jq '[.statuses[] |
-      if .state == "success" then "pass" elif .state == "pending" then "pending" else "fail" end] | join(" ")' 2>/dev/null | tr '\n' ' ') "
+      else "fail" end] | join(" ")') || fail "gh could not read the check runs of $HEAD_SHA"
+  statuses=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/status" --jq '[.statuses[] |
+      if .state == "success" then "pass" elif .state == "pending" then "pending" else "fail" end] | join(" ")') ||
+    fail "gh could not read the commit statuses of $HEAD_SHA"
+  buckets=" $(printf '%s %s' "$runs" "$statuses" | tr '\n' ' ') "
   case "$buckets" in
     *" fail "* | *" cancel "*) escalate "CI is red on PR #$PR." ;;
     *" pending "*) ;;

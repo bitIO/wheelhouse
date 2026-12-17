@@ -49,7 +49,11 @@ case "$1 $2" in
     esac ;;
   "pr merge") [ -f "$FAKE/merge-fails" ] && exit 1 ;;
   api\ repos/*/issues/*) n=${2##*/}; if [ -f "$FAKE/assoc-$n" ]; then cat "$FAKE/assoc-$n"; else echo OWNER; fi ;;
-  api\ repos/*/commits/*/check-runs | "api --paginate") case "$*" in *check-runs*) fixture checks ;; *"/status"*) fixture statuses ;; esac ;;
+  api\ repos/*/commits/*/check-runs | "api --paginate")
+    case "$*" in
+      *check-runs*) [ -f "$FAKE/checks-unreadable" ] && exit 1; fixture checks ;;
+      *"/status"*) [ -f "$FAKE/statuses-unreadable" ] && exit 1; fixture statuses ;;
+    esac ;;
 esac
 exit 0
 EOF
@@ -321,6 +325,16 @@ scenario red-on-page-two
 printf 'pass pass\nfail\n' >"$FAKE/checks"
 run
 check "24 a red check on a later page blocks the merge" lacks gh.log "pr merge"
+
+# 25. either checks read fails: a runner error (exit 2), no merge, no label
+for which in checks statuses; do
+  scenario "$which-unreadable"
+  : >"$FAKE/$which-unreadable"
+  run
+  check "25 $which unreadable: exits 2" test "$(cat "$FAKE/rc")" = 2
+  check "25 $which unreadable: no merge" lacks gh.log "pr merge"
+  check "25 $which unreadable: no needs-human" lacks gh.log "needs-human"
+done
 
 printf '%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
