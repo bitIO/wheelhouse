@@ -1,6 +1,6 @@
 {
   "name": "wheelhouse",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Workflow, check and knowledge skills plus two read-only subagents for story-driven development.",
   "author": {
     "name": "Francisco Calle"
