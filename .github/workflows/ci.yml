@@ -36,5 +36,7 @@ jobs:
         run: bash scripts/test-scan.sh
       - name: Runner tests
         run: bash scripts/test-runner.sh
+      - name: Loop tests
+        run: bash scripts/test-loop.sh
       - name: Plugin agents are up to date
         run: bash scripts/build-plugin.sh --check
