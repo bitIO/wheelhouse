@@ -145,7 +145,7 @@ printf 'CLOSED \n' >"$FAKE/info-11"
 printf 'OPEN story,needs-human\n' >"$FAKE/info-12"
 printf 'OPEN story\n' >"$FAKE/info-14"
 run
-check "2 picks #13" has herdr.log "agent prompt wh-13 /story #13 unattended"
+check "2 picks #13" has herdr.log "agent prompt wh-13-0 /story #13 unattended"
 for n in 10 11 12 14; do check "2 skips #$n" lacks herdr.log "#$n "; done
 
 # 3. starts Claude Code in a herdr pane and sends `/story #n` then `/deliver #n` with the
@@ -153,9 +153,10 @@ for n in 10 11 12 14; do check "2 skips #$n" lacks herdr.log "#$n "; done
 scenario session
 run
 check "3 workspace in the workdir, no focus" has herdr.log "workspace create --cwd $WORK --label wheelhouse #13 --no-focus"
-check "3 starts Claude Code in that pane" has herdr.log "agent start wh-13 --kind claude --pane w9:p1 -- --dangerously-skip-permissions"
-check "3 sends /story with a timeout" has herdr.log "agent prompt wh-13 /story #13 unattended --wait --timeout "
-check "3 sends /deliver with a timeout" has herdr.log "agent prompt wh-13 /deliver #13 unattended --wait --timeout "
+check "3 starts Claude Code in that pane" has herdr.log "agent start wh-13-0 --kind claude --pane w9:p1 -- --dangerously-skip-permissions"
+check "3 sends /story with a timeout" has herdr.log "agent prompt wh-13-0 /story #13 unattended --wait --timeout "
+check "3 sends /deliver with a timeout" has herdr.log "agent prompt wh-13-0 /deliver #13 unattended --wait --timeout "
+check "3 the agent name is unique per run" has herdr.log "agent start wh-13-0 "
 check "3 /story before /deliver" test "$(line_of herdr.log "/story #13")" -lt "$(line_of herdr.log "/deliver #13")"
 
 # 4. green PR: merges it, ticks the story in the epic, closes it and comments engine, driver and outcome
