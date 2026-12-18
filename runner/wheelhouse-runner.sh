@@ -154,7 +154,8 @@ fi
 [ "$rc" -eq 0 ] || escalate "herdr could not create a workspace: $(printf '%s' "$ws" | head -c 300)"
 WS_ID=$(printf '%s' "$ws" | json_field workspace_id)
 PANE=$(printf '%s' "$ws" | json_field pane_id)
-AGENT="wh-$STORY"
+# Unique per run: a workspace kept after a needs-human still holds the previous run's agent name.
+AGENT="wh-$STORY-$(date +%s)"
 
 # herdr waits for the new shell itself. A first-run dialog of the engine ends in agent_not_ready.
 out=$(herdr agent start "$AGENT" --kind "$ENGINE" --pane "$PANE" -- --dangerously-skip-permissions 2>&1) ||
