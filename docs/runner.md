@@ -37,6 +37,36 @@ runner/wheelhouse-runner.sh --repo OWNER/REPO --workdir /path/to/clone
 
 The session runs in a herdr workspace named `wheelhouse #<n>`: open herdr to watch it live. The workspace is closed after a merge and kept after a `needs-human`, so you can see where it stopped.
 
+## Running it on a schedule
+
+`runner/wheelhouse-loop.sh` runs the runner once for each repository in a list, so one scheduled job serves every repository in autopilot.
+
+1. List the repositories in `~/.config/wheelhouse/repos`, one `OWNER/REPO /path/to/clone` per line (`#` comments allowed). Each clone is put back on its default branch and pulled before its run.
+2. Optional: put the environment the runs need in `~/.config/wheelhouse/env` (sourced first), for example `export GH_TOKEN=...` when your default `gh` account isn't the one for these repositories. Keep it `chmod 600`.
+3. On macOS, a LaunchAgent runs the loop every 10 minutes. launchd never starts a second copy while one is still running, so it stays one story at a time. Save this as `~/Library/LaunchAgents/dev.wheelhouse.runner.plist`, with your paths:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.wheelhouse.runner</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/YOU/path/to/wheelhouse/runner/wheelhouse-loop.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/Users/YOU/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <key>StartInterval</key><integer>600</integer>
+  <key>StandardOutPath</key><string>/tmp/wheelhouse-runner.log</string>
+  <key>StandardErrorPath</key><string>/tmp/wheelhouse-runner.log</string>
+</dict>
+</plist>
+```
+
+`PATH` must reach `gh`, `herdr`, `claude` and `git` (`command -v` each one to check). Start it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.wheelhouse.runner.plist`; stop everything with `launchctl bootout gui/$(id -u)/dev.wheelhouse.runner`. herdr must be running, and the Mac awake.
+
 ## The `unattended` argument
 
 `story`, `deliver` and `verify`'s PR step accept `unattended`. With it, their checkpoints count as approved, the session commits and opens the PR itself, and it still stops on a STOP gate, a stop condition or a second FAIL. Without it, they behave as always.
